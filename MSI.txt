@@ -1,0 +1,373 @@
+/*
+   PROJECT: SKODA SMART AMBILIGHT (PATCHED VERSION)
+   BOARD: Arduino Nano
+   LEDS: WS2812B (5V) - 168 Total
+*/
+
+#include <FastLED.h>
+#include <EEPROM.h>
+
+// --- USER HARDWARE CONFIG ---
+#define LED_PIN     6
+#define BUTTON_PIN  4
+#define MIC_PIN     A0
+#define NUM_LEDS    168      
+#define BRIGHTNESS  255      
+#define LED_TYPE    WS2812B
+#define COLOR_ORDER GRB      
+#define VOLTS       5
+#define MAX_AMPS    3500     
+
+// --- GEOMETRY ---
+int bottom_center = 140; 
+int top_center = 56;     
+int corner_bottom_left = 113; // Approx
+int corner_top_right = 83;    // Approx
+
+// --- VARIABLES ---
+CRGB leds[NUM_LEDS];
+CRGB targetLeds[NUM_LEDS]; // Buffer for TV data
+
+// State Machine
+int currentFunction = 0; // 0=Screen, 1=Music, 2=Ambient
+int currentSubMode = 0;
+bool isNetflixMode = false;
+
+// Button Logic
+int buttonState;
+int lastButtonState = HIGH;
+unsigned long lastDebounceTime = 0;
+unsigned long buttonPressTime = 0;
+bool buttonActive = false;
+bool longPressHandled = false;
+
+// Serial/Netflix Logic
+unsigned long lastSerialTime = 0;
+unsigned long blackScreenTimer = 0;
+bool signalActive = false;
+
+// Music Smoothing Variables
+int smoothedVol = 0;
+int sampleWindow = 50; // Sample window width in mS (50 mS = 20Hz)
+
+void setup() {
+  Serial.begin(115200); 
+  Serial.setTimeout(10); // FIX: Non-blocking timeout to prevent hanging
+  
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  
+  // LED Init
+  FastLED.addLeds<LED_TYPE, LED_PIN, COLOR_ORDER>(leds, NUM_LEDS);
+  FastLED.setMaxPowerInVoltsAndMilliamps(VOLTS, MAX_AMPS);
+  FastLED.setBrightness(BRIGHTNESS);
+  
+  // Load Memory
+  loadState();
+  
+  // Run Boot Sequence (Patch 2)
+  playAudiStartup();
+  
+  // Gemini Idle (Wait for PC/TV signal)
+  while (!Serial && millis() < 10000) {
+    playGeminiIdle();
+    if (digitalRead(BUTTON_PIN) == LOW) break;
+  }
+}
+
+void loop() {
+  handleButton();
+  checkSerialStatus();
+
+  // --- MASTER MODE SELECTOR ---
+  if (currentFunction == 0) {
+    // FUNCTION 0: SCREEN SYNC
+    if (isNetflixMode) {
+      runMusicMode(); 
+    } else {
+      runScreenSync();
+    }
+  } 
+  else if (currentFunction == 1) {
+    // FUNCTION 1: MUSIC REACTIVE
+    runMusicMode();
+  } 
+  else if (currentFunction == 2) {
+    // FUNCTION 2: AMBIENT LIGHT
+    runAmbientMode();
+  }
+  
+  FastLED.show();
+}
+
+// ==========================================
+//            CORE LOGIC FUNCTIONS
+// ==========================================
+
+// 1. ADALIGHT SCREEN SYNC (FIXED FLICKERING)
+void runScreenSync() {
+  if (millis() - lastSerialTime > 5000 && !signalActive) {
+    playGeminiIdle();
+    return;
+  }
+  
+  if (Serial.available() >= 3) {
+    uint8_t magic[3];
+    Serial.readBytes(magic, 3);
+    if (magic[0] == 'A' && magic[1] == 'd' && magic[2] == 'a') {
+      uint8_t hi, lo, chk;
+      if (Serial.readBytes(&hi, 1) && Serial.readBytes(&lo, 1) && Serial.readBytes(&chk, 1)) {
+        if (chk == (hi ^ lo ^ 0x55)) {
+          lastSerialTime = millis();
+          signalActive = true;
+          
+          Serial.readBytes((char*)targetLeds, NUM_LEDS * 3);
+          
+          checkBlackScreen();
+
+          // FIX: Deadband Filter to stop Static Flicker
+          // Only update LED if color changes by more than 5 steps
+          for(int i=0; i<NUM_LEDS; i++) {
+            if (currentSubMode == 2) { // Fluid Mode (Always Smooth)
+               leds[i] = blend(leds[i], targetLeds[i], 80);
+            } else {
+               // Standard Mode - Apply Anti-Flicker
+               if (abs(leds[i].r - targetLeds[i].r) > 5 || 
+                   abs(leds[i].g - targetLeds[i].g) > 5 || 
+                   abs(leds[i].b - targetLeds[i].b) > 5) {
+                   leds[i] = targetLeds[i];
+               }
+            }
+          }
+          // End Fix
+        }
+      }
+    }
+  }
+}
+
+// 2. NETFLIX DOCTOR
+void checkBlackScreen() {
+  long totalLight = 0;
+  for(int i=0; i<NUM_LEDS; i+=5) { 
+    totalLight += targetLeds[i].r + targetLeds[i].g + targetLeds[i].b;
+  }
+  
+  if (totalLight < 50) { 
+    if (blackScreenTimer == 0) blackScreenTimer = millis();
+    if (millis() - blackScreenTimer > 5000) { 
+       isNetflixMode = true; 
+    }
+  } else {
+    blackScreenTimer = 0;
+    isNetflixMode = false; 
+  }
+}
+
+// 3. MUSIC MODE (FIXED FLICKER & COLOR)
+void runMusicMode() {
+  unsigned long startMillis = millis();
+  unsigned int peakToPeak = 0;
+  unsigned int signalMax = 0;
+  unsigned int signalMin = 1024;
+
+  // FIX 1: Proper Audio Sampling (Eliminates random noise)
+  while (millis() - startMillis < sampleWindow) {
+     int sample = analogRead(MIC_PIN);
+     if (sample < 1024) {
+        if (sample > signalMax) signalMax = sample;
+        if (sample < signalMin) signalMin = sample;
+     }
+  }
+  peakToPeak = signalMax - signalMin;  
+  
+  // FIX 2: Smoothing (Prevents twitching)
+  // New value is 80% old value, 20% new value
+  smoothedVol = (smoothedVol * 0.8) + (peakToPeak * 0.2); 
+  
+  // Map volume to LED count
+  int vol = map(smoothedVol, 20, 400, 0, 255);
+  vol = constrain(vol, 0, 255);
+
+  if (currentSubMode == 0) { // Classic VU
+    int height = map(vol, 0, 255, 0, NUM_LEDS/2);
+    fadeToBlackBy(leds, NUM_LEDS, 60); // Faster fade for cleaner look
+    
+    for(int i=0; i<height; i++) {
+      // FIX 3: Dynamic Color (Not just Green at bottom)
+      // Color changes based on Height AND Time
+      byte hue = 90 - map(i, 0, NUM_LEDS/2, 0, 90); // Green to Red
+      if (i < 5) hue = map(millis()/50, 0, 255, 0, 255); // Bottom rotates colors
+      
+      CRGB col = CHSV(hue, 255, 255); 
+      
+      int leftSide = (bottom_center - i + NUM_LEDS) % NUM_LEDS;
+      int rightSide = (bottom_center + i) % NUM_LEDS;
+      leds[leftSide] = col;
+      leds[rightSide] = col;
+    }
+  }
+  else if (currentSubMode == 1) { // Pulse
+    int b = map(vol, 10, 255, 20, 255);
+    fill_solid(leds, NUM_LEDS, CHSV(160, 255, b)); 
+  }
+  else if (currentSubMode == 2) { // Disco
+    fadeToBlackBy(leds, NUM_LEDS, 10);
+    if (vol > 100) {
+      leds[random(NUM_LEDS)] = CHSV(random(255), 255, 255);
+    }
+  }
+}
+
+// 4. AMBIENT MODE
+void runAmbientMode() {
+  if (currentSubMode == 0) { 
+    fill_solid(leds, NUM_LEDS, CRGB::Black); 
+    for(int i=0; i<NUM_LEDS; i++) {
+      leds[i] = CHSV(10 + sin8(i*5 + millis()/10)/10, 220, 150); 
+    }
+  }
+  else if (currentSubMode == 1) { 
+    for(int i=0; i<NUM_LEDS; i++) {
+      leds[i] = CHSV(150 + sin8(i*2 + millis()/20)/10, 255, 100); 
+    }
+  }
+  else if (currentSubMode == 2) { 
+    fill_solid(leds, NUM_LEDS, CRGB(255, 160, 50)); 
+  }
+}
+
+// ==========================================
+//          ANIMATIONS & HELPERS
+// ==========================================
+
+void playAudiStartup() {
+  FastLED.clear();
+  // Part 1: Bottom to Top (Standard)
+  for (int i = 0; i <= (NUM_LEDS/2); i++) {
+    int posA = (bottom_center + i) % NUM_LEDS; 
+    int posB = (bottom_center - i + NUM_LEDS) % NUM_LEDS; 
+    
+    if (posA == top_center || posB == top_center) break;
+
+    leds[posA] = CRGB::Red;
+    leds[posB] = CRGB::Red;
+    FastLED.show();
+    delay(15); 
+    
+    leds[posA].fadeToBlackBy(150);
+    leds[posB].fadeToBlackBy(150);
+  }
+  
+  // Part 2: Laser Shot Flowing Bottom to Top (PATCH 2 REQUEST)
+  for(int j=0; j<2; j++) { // 2 Waves
+    for(int i=0; i<60; i++) { // Shoot up
+       // Start from bottom corners moving up
+       int left = (bottom_center - 10 - i + NUM_LEDS) % NUM_LEDS; 
+       int right = (bottom_center + 10 + i) % NUM_LEDS;
+       
+       leds[left] = CRGB::White;
+       leds[right] = CRGB::White;
+       FastLED.show();
+       delay(2); // Fast Laser
+       leds[left] = CRGB::Black;
+       leds[right] = CRGB::Black;
+    }
+  }
+
+  // Flash at top
+  fill_solid(leds, NUM_LEDS, CRGB::Red);
+  FastLED.show();
+  delay(300);
+  for(int k=0; k<255; k+=5) { fadeToBlackBy(leds, NUM_LEDS, 10); FastLED.show(); delay(5); }
+}
+
+void playTapCollision() {
+   // REQUEST: Beams from Bottom Left and Top Right colliding
+   FastLED.clear();
+   int p1 = corner_bottom_left;
+   int p2 = corner_top_right;
+   
+   for(int i=0; i<40; i++) {
+     fadeToBlackBy(leds, NUM_LEDS, 50);
+     leds[(p1 + i) % NUM_LEDS] = CRGB::Red; // Bottom Left moving right
+     leds[(p2 - i + NUM_LEDS) % NUM_LEDS] = CRGB::Red; // Top Right moving left
+     FastLED.show();
+     delay(8);
+   }
+   // Explosion
+   fill_solid(leds, NUM_LEDS, CRGB::White);
+   FastLED.show();
+   delay(50);
+   fill_solid(leds, NUM_LEDS, CRGB::Black);
+   FastLED.show();
+}
+
+void playGeminiIdle() {
+  uint8_t beat = beatsin8(10, 0, 255);
+  fill_rainbow(leds, NUM_LEDS, beat, 5);
+  FastLED.show();
+}
+
+void handleButton() {
+  int reading = digitalRead(BUTTON_PIN);
+  if (reading != lastButtonState) { lastDebounceTime = millis(); }
+  
+  if ((millis() - lastDebounceTime) > 50) {
+    if (reading != buttonState) {
+      buttonState = reading;
+      if (buttonState == LOW) { // Press
+        buttonPressTime = millis();
+        buttonActive = true;
+        longPressHandled = false;
+      } else { // Release
+        if (buttonActive && !longPressHandled) {
+          // TAP: Play Collision Animation (REQUESTED)
+          playTapCollision();
+          
+          currentSubMode++;
+          if (currentSubMode > 2) currentSubMode = 0;
+          saveState();
+        }
+        buttonActive = false;
+      }
+    }
+  }
+  
+  if (buttonActive && (millis() - buttonPressTime > 1000) && !longPressHandled) {
+    // LONG PRESS
+    currentFunction++;
+    if (currentFunction > 2) currentFunction = 0;
+    currentSubMode = 0; 
+    flashFeedback(CRGB::Blue);
+    saveState();
+    longPressHandled = true;
+  }
+  lastButtonState = reading;
+}
+
+void flashFeedback(CRGB color) {
+  fill_solid(leds, NUM_LEDS, color);
+  FastLED.show();
+  delay(150);
+  fill_solid(leds, NUM_LEDS, CRGB::Black);
+  FastLED.show();
+}
+
+void checkSerialStatus() {
+  if (Serial.available() && !signalActive) {
+    signalActive = true;
+  }
+}
+
+// --- MEMORY ---
+void saveState() {
+  EEPROM.update(0, currentFunction);
+  EEPROM.update(1, currentSubMode);
+}
+
+void loadState() {
+  currentFunction = EEPROM.read(0);
+  currentSubMode = EEPROM.read(1);
+  if (currentFunction > 2) currentFunction = 0;
+  if (currentSubMode > 2) currentSubMode = 0;
+}
